@@ -2,7 +2,7 @@ import heapq
 from typing import Any
 from collections import defaultdict
 from tinygrad.uop.ops import PatternMatcher, UOp, Ops, UPat, multirange_str
-from tinygrad.helpers import prod, getenv, TUPLE_ORDER
+from tinygrad.helpers import prod, getenv, TUPLE_ORDER, cpu_profile, TracingKey
 
 def linearize(sink:UOp) -> list[UOp]:
   # this is a toposort with priority
@@ -35,6 +35,8 @@ def linearize(sink:UOp) -> list[UOp]:
       case Ops.STORE: priority = 1    # place stores late
       case Ops.RANGE: priority = 5    # placing RANGE is good
       case Ops.END: priority = -5     # placing END is bad
+      case Ops.KERNEL: priority = 10  # kernels scheduled by dependency depth
+      case Ops.AFTER: priority = 0    # AFTER passthrough
       case _: priority = 0            # everything else has priority 0
     priorities[u] = (run_count, priority, extra)
 
@@ -99,3 +101,133 @@ pm_split_ends = PatternMatcher([
   # split the ends
   (UPat(Ops.END, name="e"), do_split_ends),
 ])
+
+# **** schedule linearizer
+
+def linearize_schedule(sched_sink:UOp) -> tuple[list, UOp]:
+  from tinygrad.engine.realize import ExecItem
+
+  with cpu_profile(TracingKey("linearize schedule")):
+    # collect all KERNEL and RANGE nodes, compute dependency depth from AFTER edges
+    depth: dict[UOp, int] = {}
+    kernels_and_ranges: list[UOp] = []
+
+    for u in sched_sink.toposort():
+      if u.op is Ops.RANGE:
+        depth[u] = 0
+        kernels_and_ranges.append(u)
+      elif u.op is Ops.END:
+        # END inherits depth from its RANGE
+        depth[u] = depth.get(u.src[0], 0) if u.src[0].op is Ops.RANGE else 0
+        kernels_and_ranges.append(u)
+      elif u.op is Ops.AFTER and u.src[1].op is not Ops.RANGE:
+        k = u.src[1]
+        if k not in depth:
+          # compute depth as max of all AFTER dependencies + 1
+          after_deps = []
+          for s in (k.src[0].src if k.op is Ops.END else k.src):
+            if s.op is Ops.AFTER:
+              after_deps.append(s.src[1])
+            elif s.op in {Ops.MSELECT, Ops.MSTACK}:
+              for ss in s.src:
+                if ss.op is Ops.MSELECT: ss = ss.src[0]
+                if ss.op is Ops.AFTER:
+                  after_deps.append(ss.src[1])
+          depth[k] = max([depth.get(d, 0) for d in after_deps], default=0) + 1
+          kernels_and_ranges.append(k)
+
+    # build in_degree based on AFTER edges (same logic as create_schedule)
+    # track insertion order to match original deque behavior
+    children: dict[UOp, list[UOp]] = {}
+    in_degree: dict[UOp, int] = {}
+    insertion_order: dict[UOp, int] = {}
+    insertion_counter = 0
+    for u in sched_sink.toposort():
+      if u.op is Ops.RANGE:
+        if u not in in_degree:
+          in_degree[u] = 0
+          insertion_order[u] = insertion_counter
+          insertion_counter += 1
+        continue
+      if u.op is not Ops.AFTER or u.src[1].op is Ops.RANGE: continue
+      k = u.src[1]
+      if k not in in_degree:
+        in_degree[k] = 0
+        insertion_order[k] = insertion_counter
+        insertion_counter += 1
+      for s in k.src[0].src if k.op is Ops.END else k.src:
+        if s.op is Ops.AFTER:
+          children.setdefault(s.src[1], []).append(k)
+          in_degree[k] += 1
+        elif s.op in {Ops.MSELECT, Ops.MSTACK}:
+          for ss in s.src:
+            if ss.op is Ops.MSELECT: ss = ss.src[0]
+            if ss.op is not Ops.BUFFER:
+              assert ss.op is Ops.AFTER, f"ss.op is not AFTER, it's {ss.op}"
+              children.setdefault(ss.src[1], []).append(k)
+              in_degree[k] += 1
+        elif s.op in {Ops.BUFFER, Ops.BIND}:
+          pass
+        else:
+          raise RuntimeError(f"input to kernel must be AFTER or BUFFER, not {s.op}")
+
+    # priority-based heap linearization respecting dependencies
+    # priority: (depth, type_priority, run_count)
+    priorities: dict[UOp, tuple[int, int, int]] = {}
+    for k in in_degree:
+      if k.op is Ops.RANGE:
+        priorities[k] = (0, 5, 0)
+      elif k.op is Ops.END:
+        priorities[k] = (depth.get(k, 0), -5, 0)
+      else:
+        run_count = prod([int(r.vmax)+1 for r in k.ranges]) if hasattr(k, 'ranges') else 0
+        priorities[k] = (depth.get(k, 0), 10, run_count)
+
+    # heap-based scheduling with dependency constraints
+    # use insertion_order as tie-breaker to match original deque behavior
+    heap: list[tuple[tuple[int, int, int, int], UOp]] = []
+    for k, v in in_degree.items():
+      if v == 0: heapq.heappush(heap, (priorities.get(k, (0, 0, 0)) + (insertion_order.get(k, 0),), k))
+
+    schedule: list[tuple|UOp] = []
+    while heap:
+      _, k = heapq.heappop(heap)
+      rk = k
+      if k.op is Ops.END: k = k.src[0]
+      if k.op is Ops.RANGE: schedule.append(k)
+      elif k.op is Ops.KERNEL:
+        ast = k.arg.ast
+        buf_uops = tuple(s.buf_uop for s in k.src if s.op is not Ops.BIND)
+        bound_ranges = tuple(s for s in k.src if s.op is Ops.BIND and len(s.src) > 1 and s.src[1].op is Ops.RANGE)
+        schedule.append((ast, buf_uops, k.arg.metadata, {}, bound_ranges))
+        if rk.op is Ops.END: schedule.append(rk)
+      else:
+        raise RuntimeError(f"can't schedule {k.op}")
+      for x in children.get(rk, []):
+        in_degree[x] -= 1
+        if in_degree[x] == 0: heapq.heappush(heap, (priorities.get(x, (0, 0, 0)) + (insertion_order.get(x, 0),), x))
+
+  with cpu_profile(TracingKey("expand ranges")):
+    pre_schedule: list[ExecItem] = []
+    buf_uops_list: list[UOp] = []
+    sched_ptr = 0
+    in_ranges: dict[UOp, int] = {}
+    range_ptrs: dict[UOp, int] = {}
+    while sched_ptr < len(schedule):
+      si = schedule[sched_ptr]
+      if isinstance(si, UOp):
+        if si.op is Ops.RANGE:
+          in_ranges[si] = 0
+          range_ptrs[si] = sched_ptr + 1
+        elif si.op is Ops.END:
+          if in_ranges[si.src[1]] < si.src[1].vmax:
+            in_ranges[si.src[1]] += 1
+            sched_ptr = range_ptrs[si.src[1]]
+            continue
+      else:
+        ast, buf_uops, metadata, fixedvars, bound_ranges = si
+        fixedvars = fixedvars | {s.src[0].arg[0]:in_ranges[s.src[1]] for s in bound_ranges}
+        pre_schedule.append(ExecItem(ast, [], metadata, fixedvars))
+        buf_uops_list.append(UOp.sink(*buf_uops))
+      sched_ptr += 1
+  return pre_schedule, UOp.sink(*buf_uops_list)
